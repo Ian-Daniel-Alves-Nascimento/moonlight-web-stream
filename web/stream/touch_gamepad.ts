@@ -20,6 +20,12 @@
 //   - layouts per genre: standard, action, retro (floating 8-way D-pad) and racing (analog
 //     pedals set by how high the thumb sits).
 //
+// Two surfaces share all of that. "overlay" sits on top of a game picture: thin, translucent,
+// out of the way. "full" is for a phone that is ONLY a controller (the picture is on the TV):
+// the player isn't looking at it, so every point of the glass answers (a touch between two
+// controls goes to the nearest), the controls are large and solid, and their place follows
+// where this player's thumbs rest (calibrate()).
+//
 // Output follows XInput: sticks -1..1 with Y UP positive, triggers 0..1, buttons as XUSB bits.
 
 export const PAD = {
@@ -31,6 +37,10 @@ export const PAD = {
 
 export type TouchGamepadLayout = "standard" | "action" | "retro" | "racing"
 export type TouchGamepadLook = "stick" | "touchpad"
+export type TouchGamepadSurface = "overlay" | "full"
+
+/// Where the thumbs rest, in CSS px: x from the pad's own side edge, y from the bottom
+export type TouchGamepadAnchors = { left: { x: number, y: number }, right: { x: number, y: number } }
 
 export type TouchGamepadExtraButton = {
     id: string
@@ -55,7 +65,10 @@ export type TouchGamepadOptions = {
     /// Drawn sideways on an upright phone (iOS can't lock the orientation of a page)
     rotation: 0 | 90 | -90
     extraButtons: Array<TouchGamepadExtraButton>
-    texts: { brake: string, gas: string, show: string }
+    surface: TouchGamepadSurface
+    /// Only for the full surface; null = the default place
+    anchors: TouchGamepadAnchors | null
+    texts: { brake: string, gas: string, show: string, calibrate?: string }
 }
 
 export type TouchGamepadState = {
@@ -89,6 +102,8 @@ export function defaultTouchGamepadOptions(): TouchGamepadOptions {
         sprintAtEdge: false,
         rotation: 0,
         extraButtons: [],
+        surface: "overlay",
+        anchors: null,
         texts: { brake: "BRAKE", gas: "GAS", show: "Show the on-screen controller" },
     }
 }
@@ -115,6 +130,10 @@ const LOOK_ANTI_DEAD_ZONE = 0.18
 const LOOK_MIN_PX_PER_FRAME = 0.25
 const LOOK_SMOOTHING = 0.55
 const LOOK_HOLD_MS = 34
+// Calibration: both thumbs still for this long
+const CALIBRATE_HOLD_MS = 900
+const CALIBRATE_STILL_PX = 14
+const CALIBRATE_TIMEOUT_MS = 20000
 
 type Box = { x: number, y: number, w: number, h: number }
 
@@ -160,6 +179,7 @@ type DpadCtl = {
     y: number
     r: number
     floating: boolean
+    /// Floating: where it can be born. Fixed: the whole area that answers for it
     zone?: Box
     el?: HTMLElement
 }
@@ -244,7 +264,39 @@ const STYLE = `
   border:calc(var(--u)*1.6px) solid rgba(255,255,255,.6);opacity:.7;color:#fff;padding:0;box-sizing:border-box;cursor:pointer}
 .ltpad-chip svg{width:60%;height:60%}
 .ltpad-collapsed .ltpad-chip{display:flex}
-@media (prefers-reduced-motion: reduce){.ltpad-c,.ltpad-stick{transition:none}}
+.ltpad-full .ltpad-c{opacity:calc(.35 + var(--a)*.65);transition:opacity .14s ease,transform .08s ease,background-color .1s ease,color .1s ease}
+.ltpad-full .ltpad-btn{background:#1b202b;border:0;color:#e9edf5;box-shadow:inset 0 1px 0 rgba(255,255,255,.1)}
+.ltpad-full .ltpad-pill{border-radius:calc(var(--u)*20px);font-size:calc(var(--u)*17px)}
+.ltpad-full .ltpad-small{font-size:calc(var(--u)*13px);color:#98a2b5}
+.ltpad-full .ltpad-sys{color:#c3cbd9;border-radius:calc(var(--u)*16px)}
+.ltpad-full .ltpad-sys svg{width:calc(var(--u)*24px);height:calc(var(--u)*24px)}
+.ltpad-full .ltpad-host{background:transparent;box-shadow:none;color:#8b95a8}
+.ltpad-full .ltpad-face{font-size:calc(var(--u)*27px)}
+.ltpad-full .ltpad-btn.on{opacity:1;transform:scale(.96);background:#e9edf5;color:#0b0e14;box-shadow:none}
+.ltpad-full .ltpad-face.on{background:var(--tone)}
+.ltpad-full .ltpad-face.on b{color:#0b0e14!important}
+.ltpad-full .ltpad-pedal{border-radius:calc(var(--u)*24px)}
+.ltpad-full .ltpad-pedal.on{transform:none;background:#1b202b;color:#e9edf5}
+.ltpad-full .ltpad-pedal .ltpad-fill{background:#8f9ab0}
+.ltpad-full .ltpad-stick{border:0;background:#12161e;box-shadow:inset 0 0 0 calc(var(--u)*2px) #2a3140}
+.ltpad-full .ltpad-stick.h{border-radius:calc(var(--u)*44px)}
+.ltpad-full .ltpad-stick.on{opacity:1}
+.ltpad-full .ltpad-stick.rim{box-shadow:inset 0 0 0 calc(var(--u)*4px) #e9edf5}
+.ltpad-full .ltpad-knob{background:radial-gradient(circle at 50% 40%,#3b4457,#2a3140 70%);box-shadow:0 4px 12px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.14)}
+.ltpad-full .ltpad-stick.on .ltpad-knob{background:#e9edf5}
+.ltpad-full .ltpad-stick-tag{display:none}
+.ltpad-full .ltpad-dpad svg{filter:none}
+.ltpad-full .ltpad-dpad .x{fill:#1b202b;stroke:none}
+.ltpad-full .ltpad-dpad .arm.on{fill:#e9edf5}
+.ltpad-full .ltpad-dpad .ar{fill:#98a2b5}
+.ltpad-look{position:absolute;box-sizing:border-box;border-radius:calc(var(--u)*24px);background:#0e1118;pointer-events:none;
+  background-image:radial-gradient(circle,#262d3a 1.2px,transparent 1.6px);background-size:calc(var(--u)*22px) calc(var(--u)*22px);background-position:center}
+.ltpad-calib .ltpad-c,.ltpad-calib .ltpad-look{opacity:.12!important}
+.ltpad-calib-text{position:absolute;left:18%;right:18%;top:16%;text-align:center;font-size:19px;line-height:1.4;font-weight:650;color:#fff;pointer-events:none}
+.ltpad-thumb{position:absolute;width:104px;height:104px;margin:-52px 0 0 -52px;border-radius:50%;pointer-events:none;
+  border:3px solid #fff;animation:ltpad-hold .9s ease-out both}
+@keyframes ltpad-hold{from{transform:scale(1.5);opacity:.25}to{transform:scale(1);opacity:1}}
+@media (prefers-reduced-motion: reduce){.ltpad-c,.ltpad-stick{transition:none}.ltpad-thumb{animation:none}}
 `
 
 /// Short haptic ticks. Android: the Vibration API. iOS has none for pages, but toggling an
@@ -359,6 +411,10 @@ export class TouchGamepad {
     private sticks: Array<StickCtl> = []
     private dpads: Array<DpadCtl> = []
     private looks: Array<LookCtl> = []
+    // Full surface: below the shoulder row, and the area where any touch is a face button
+    private bandBottom = 0
+    private faceZone: Box | null = null
+    private calibration: { done: (anchors: TouchGamepadAnchors | null) => void, timer: number, limit: number, text: HTMLElement, marks: Map<number, HTMLElement> } | null = null
 
     private fingers = new Map<number, Finger>()
     private stickMemory: Record<"left" | "right", StickMemory> = {
@@ -493,6 +549,65 @@ export class TouchGamepad {
     getState(): TouchGamepadState {
         return { ...this.lastState }
     }
+    /// Full surface: waits for both thumbs to rest on the glass and reports where. The caller
+    /// keeps the result and hands it back in options.anchors. null: gave up.
+    calibrate(done: (anchors: TouchGamepadAnchors | null) => void) {
+        this.endCalibration(null)
+        this.releaseAll()
+        const text = element("div", "ltpad-calib-text", this.surface)
+        text.textContent = this.options.texts.calibrate ?? ""
+        this.root.classList.add("ltpad-calib")
+        this.calibration = { done, timer: 0, marks: new Map(), text, limit: window.setTimeout(() => this.endCalibration(null), CALIBRATE_TIMEOUT_MS) }
+    }
+    private endCalibration(anchors: TouchGamepadAnchors | null) {
+        const calibration = this.calibration
+        if (!calibration) {
+            return
+        }
+        this.calibration = null
+        clearTimeout(calibration.timer)
+        clearTimeout(calibration.limit)
+        calibration.text.remove()
+        calibration.marks.forEach(mark => mark.remove())
+        this.root.classList.remove("ltpad-calib")
+        this.fingers.clear()
+        calibration.done(anchors)
+    }
+    /// Restarts the wait whenever a thumb lands, lifts or slides
+    private watchCalibration() {
+        const calibration = this.calibration
+        if (!calibration) {
+            return
+        }
+        clearTimeout(calibration.timer)
+        for (const [id, mark] of calibration.marks) {
+            if (!this.fingers.has(id)) {
+                mark.remove()
+                calibration.marks.delete(id)
+            }
+        }
+        const fingers = [...this.fingers.values()]
+        for (const finger of fingers) {
+            finger.cx = finger.x
+            finger.cy = finger.y
+            calibration.marks.get(finger.id)?.remove()
+            const mark = element("div", "ltpad-thumb", this.surface)
+            mark.style.left = `${finger.x}px`
+            mark.style.top = `${finger.y}px`
+            calibration.marks.set(finger.id, mark)
+        }
+        const left = fingers.find(f => f.x < this.area.w / 2)
+        const right = fingers.find(f => f.x >= this.area.w / 2)
+        if (fingers.length == 2 && left && right) {
+            calibration.timer = window.setTimeout(() => {
+                this.tick(true)
+                this.endCalibration({
+                    left: { x: Math.round(left.x), y: Math.round(this.area.h - left.y) },
+                    right: { x: Math.round(this.area.w - right.x), y: Math.round(this.area.h - right.y) },
+                })
+            }, CALIBRATE_HOLD_MS)
+        }
+    }
     /// Lets go of everything (and tells the game): leaving the page, hiding, rotating...
     releaseAll() {
         for (const finger of this.fingers.values()) {
@@ -516,6 +631,7 @@ export class TouchGamepad {
         if (this.destroyed) {
             return
         }
+        this.endCalibration(null)
         this.releaseAll()
         this.destroyed = true
         window.removeEventListener("resize", this.onResize)
@@ -610,6 +726,22 @@ export class TouchGamepad {
 
         const W = this.area.w
         const H = this.area.h
+        const full = this.options.surface == "full" && W > H
+        this.root.classList.toggle("ltpad-full", full)
+        this.bandBottom = 0
+        this.faceZone = null
+        if (full) {
+            this.buttons = []
+            this.sticks = []
+            this.dpads = []
+            this.looks = []
+            rootStyle.setProperty("--a", String(clamp(this.options.opacity, 0.15, 1)))
+            Object.assign(this.surface.style, { left: "0px", top: "0px", width: `${W}px`, height: `${H}px` })
+            this.layoutFull(W, H, insets)
+            this.build()
+            this.render()
+            return
+        }
         // Sized in CSS pixels (about the same physical size on phones and tablets), shrunk on
         // short screens so everything still fits
         const u = clamp(Math.min(H / 380, W / 760), 0.72, 1.15) * clamp(this.options.size, 0.6, 1.5)
@@ -719,6 +851,138 @@ export class TouchGamepad {
         this.render()
     }
 
+    /// The whole screen as a controller. Like an Xbox pad: the outer pair (left stick, face
+    /// buttons) where the thumbs rest, the inner pair (D-pad, right stick) lower and closer to
+    /// the middle, shoulders along the whole top edge, small buttons in the middle column.
+    /// Fits 735 x 380 units; whatever is left over goes to the middle column.
+    private layoutFull(W: number, H: number, insets: { top: number, right: number, bottom: number, left: number }) {
+        const L = insets.left + 8
+        const R = W - insets.right - 8
+        const T = insets.top + 8
+        const B = H - insets.bottom - 6
+        const u = Math.min((R - L) / 735, (B - T) / 366, 1.35)
+        // The size option changes what is drawn; the areas that answer are already everything
+        const k = clamp(this.options.size, 0.8, 1.12)
+        this.unit = u
+        this.root.style.setProperty("--u", String(u))
+
+        const mid = (L + R) / 2
+        const column = 67 * u
+        const layout = this.options.layout
+        const slack = Math.max(0, (R - L) / 2 - 367.5 * u)
+
+        // -- Shoulders: edge to edge, so the corner of the phone is the target
+        const bandH = 66 * u
+        this.bandBottom = T + bandH + 7 * u
+        const bar = (id: string, label: string, x0: number, x1: number, bit: number, trigger?: "lt" | "rt") => {
+            this.addButton({ id, label, bit, trigger, shape: "pill", x: (x0 + x1) / 2, y: T + bandH / 2, w: x1 - x0, h: bandH, slop: 7 * u, group: "other" }, "ltpad-pill")
+        }
+        const inner = mid - column - 8 * u
+        const innerR = mid + column + 8 * u
+        if (layout == "racing") {
+            bar("lb", "LB", L, inner, PAD.LB)
+            bar("rb", "RB", innerR, R, PAD.RB)
+        } else {
+            const cut = L + (inner - L) * 0.55
+            const cutR = R - (R - innerR) * 0.55
+            bar("lt", "LT", L, cut - 3 * u, 0, "lt")
+            bar("lb", "LB", cut + 3 * u, inner, PAD.LB)
+            bar("rb", "RB", innerR, cutR - 3 * u, PAD.RB)
+            bar("rt", "RT", cutR + 3 * u, R, 0, "rt")
+        }
+
+        // -- Middle column: out of the way of both thumbs, nothing here answers by proximity
+        const top = this.bandBottom
+        const small = (id: string, svg: string, bit: number, x: number, y: number, w: number) =>
+            this.addButton({ id, label: "", svg, bit, shape: "pill", x, y, w, h: 48 * u, slop: 4 * u, group: "other" }, "ltpad-sys")
+        const rowMid = top + (B - top) * 0.42
+        small("back", SVG_VIEW, PAD.BACK, mid - 32 * u, rowMid, 58 * u)
+        small("guide", SVG_HOME, PAD.GUIDE, mid, rowMid - 56 * u, 58 * u)
+        small("start", SVG_MENU, PAD.START, mid + 32 * u, rowMid, 58 * u)
+        const extras = this.options.extraButtons
+        extras.forEach((extra, i) => {
+            this.addButton({ id: "extra-" + extra.id, label: "", svg: extra.svg, bit: 0, extra: extra.id, shape: "circle", x: mid + (i - (extras.length - 1) / 2) * 60 * u, y: T + 24 * u, w: 48 * u, h: 48 * u, slop: 4 * u, group: "other" }, "ltpad-sys ltpad-host")
+        })
+        const clicks = (left: boolean, right: boolean) => {
+            const y = B - 25 * u
+            if (left) this.addButton({ id: "ls", label: "L3", bit: PAD.LS, shape: "pill", x: right ? mid - 27 * u : mid, y, w: 48 * u, h: 46 * u, slop: 4 * u, group: "other" }, "ltpad-pill ltpad-small")
+            if (right) this.addButton({ id: "rs", label: "R3", bit: PAD.RS, shape: "pill", x: left ? mid + 27 * u : mid, y, w: 48 * u, h: 46 * u, slop: 4 * u, group: "other" }, "ltpad-pill ltpad-small")
+        }
+
+        // -- Where the thumbs rest (calibrated, or the middle of what is left)
+        const anchors = this.options.anchors
+        const place = (side: "left" | "right", x: number, half: number): [number, number] => {
+            const anchor = anchors?.[side]
+            const y = clamp(anchor ? H - anchor.y : (top + B) / 2, top + half * u + 4 * u, B - half * u)
+            const edge = side == "left" ? L : W - R
+            const own = clamp(anchor ? anchor.x : edge + x * u, edge + x * u, edge + x * u + slack)
+            return [side == "left" ? own : W - own, y]
+        }
+        const face = (cx: number, cy: number, spacing: number, radius: number) => {
+            const defs: Array<[string, number, number, number, string]> = [
+                ["a", PAD.A, 0, 1, "#7ed957"], ["b", PAD.B, 1, 0, "#ff6b5e"], ["x", PAD.X, -1, 0, "#5aa9ff"], ["y", PAD.Y, 0, -1, "#ffd84a"],
+            ]
+            for (const [id, bit, dx, dy, tone] of defs) {
+                const button = this.addButton({ id, label: id.toUpperCase(), bit, shape: "circle", x: cx + dx * spacing * u, y: cy + dy * spacing * u, w: radius * 2 * u * k, h: radius * 2 * u * k, slop: radius * 0.38 * u, group: "face", tone }, "ltpad-face")
+                button.el?.style.setProperty("--tone", tone)
+            }
+        }
+        const zone = (x0: number, x1: number): Box => ({ x: x0, y: top, w: x1 - x0, h: H - top })
+        const colL = mid - column
+        const colR = mid + column
+
+        if (layout == "racing") {
+            // Two pedals the height of the hand; the left thumb only steers
+            const h = B - top
+            this.addButton({ id: "rt", label: "RT", bit: 0, trigger: "rt", analog: true, shape: "pedal", x: R - 62 * u, y: top + h / 2, w: 124 * u, h, slop: 0, group: "other" }, "ltpad-big")
+            this.addButton({ id: "lt", label: "LT", bit: 0, trigger: "lt", analog: true, shape: "pedal", x: R - (124 + 8 + 50) * u, y: top + h / 2, w: 100 * u, h, slop: 0, group: "other" }, "ltpad-big")
+            // The face buttons take the right half of the middle and the system row moves up
+            const fx = R - (232 + 8) * u - 66 * u
+            face(fx, B - 78 * u, 42, 25)
+            this.faceZone = { x: fx - 72 * u, y: B - 150 * u, w: 140 * u, h: H }
+            const [sx, sy] = place("left", 116, 60)
+            this.dpads.push({ kind: "dpad", x: fx - 146 * u, y: B - 56 * u, r: 50 * u * k, floating: false, zone: { x: fx - 210 * u, y: B - 130 * u, w: 134 * u, h: H } })
+            this.sticks.push({ kind: "stick", side: "left", home: { x: sx, y: sy }, r: 104 * u, zone: zone(0, fx - 72 * u), horizontal: true })
+            for (const button of this.buttons) {
+                if (button.id == "guide") { button.x = mid - 66 * u; button.y = top + 30 * u }
+                if (button.id == "back") { button.x = mid; button.y = top + 30 * u }
+                if (button.id == "start") { button.x = mid + 66 * u; button.y = top + 30 * u }
+            }
+            return
+        }
+        if (layout == "retro") {
+            const [dx, dy] = place("left", 124, 104)
+            const [fx, fy] = place("right", 124, 116)
+            this.dpads.push({ kind: "dpad", x: dx, y: dy, r: 104 * u * k, floating: false, zone: zone(0, colL) })
+            face(fx, fy, 73, 43)
+            this.faceZone = zone(colR, W)
+            return
+        }
+        clicks(true, true)
+        const [lx, ly] = place("left", 92, 74)
+        const dpadX = lx + 138 * u
+        this.sticks.push({ kind: "stick", side: "left", home: { x: lx, y: ly }, r: 66 * u * k, zone: zone(0, dpadX - 62 * u), horizontal: false })
+        this.dpads.push({ kind: "dpad", x: dpadX, y: B - 62 * u, r: 54 * u * k, floating: false, zone: zone(dpadX - 62 * u, colL) })
+        const [fx, fy] = place("right", 96, 94)
+        if (layout == "action") {
+            // Aim with the fire thumb: the rest of the right side is the camera
+            face(fx, fy, 56, 32)
+            this.addButton({ id: "fire", label: "RT", bit: 0, trigger: "rt", look: true, shape: "circle", x: fx - 156 * u, y: B - 58 * u, w: 108 * u * k, h: 108 * u * k, slop: 6 * u, group: "other" }, "ltpad-big")
+            this.addButton({ id: "aim", label: "LT", bit: 0, trigger: "lt", shape: "circle", x: fx - 168 * u, y: top + 44 * u, w: 74 * u * k, h: 74 * u * k, slop: 6 * u, group: "other" }, "ltpad-pill")
+            this.looks.push({ kind: "look", zone: zone(colR, W) })
+            return
+        }
+        face(fx, fy, 57, 33)
+        const camX = fx - 158 * u
+        const cam = zone(colR, camX + 64 * u)
+        this.faceZone = zone(camX + 64 * u, W)
+        if (this.options.look == "touchpad") {
+            this.looks.push({ kind: "look", zone: cam })
+        } else {
+            this.sticks.push({ kind: "stick", side: "right", home: { x: camX, y: B - 60 * u }, r: 55 * u * k, zone: cam, horizontal: false })
+        }
+    }
+
     private addButton(def: Omit<ButtonCtl, "kind" | "value">, className: string): ButtonCtl {
         const button: ButtonCtl = { kind: "button", value: 0, ...def }
         const el = element("div", `ltpad-c ltpad-btn ${className}`)
@@ -747,15 +1011,30 @@ export class TouchGamepad {
         return button
     }
 
+    /// Steering bar of the racing layout
+    private barHeight(): number {
+        return (this.root.classList.contains("ltpad-full") ? 88 : 52) * this.unit
+    }
+
     private build() {
         this.surface.replaceChildren()
+        if (this.root.classList.contains("ltpad-full")) {
+            // Drag-to-look has no control to draw: show where it is
+            for (const look of this.looks) {
+                const el = element("div", "ltpad-look", this.surface)
+                el.style.left = `${look.zone.x + 4}px`
+                el.style.top = `${look.zone.y + 2}px`
+                el.style.width = `${look.zone.w - 8}px`
+                el.style.height = `${look.zone.h - 8}px`
+            }
+        }
         for (const stick of this.sticks) {
             const base = element("div", "ltpad-c ltpad-stick" + (stick.horizontal ? " h" : ""), this.surface)
-            const height = stick.horizontal ? 52 * this.unit : stick.r * 2
+            const height = stick.horizontal ? this.barHeight() : stick.r * 2
             base.style.width = `${stick.r * 2}px`
             base.style.height = `${height}px`
             const knob = element("div", "ltpad-knob", base)
-            const knobSize = (stick.horizontal ? 40 : stick.r * 0.92) * (stick.horizontal ? this.unit : 1)
+            const knobSize = (stick.horizontal ? this.barHeight() / this.unit - 12 : stick.r * 0.92) * (stick.horizontal ? this.unit : 1)
             knob.style.width = `${knobSize}px`
             knob.style.height = `${knobSize}px`
             const tag = element("div", "ltpad-stick-tag", base)
@@ -771,6 +1050,8 @@ export class TouchGamepad {
         }
         for (const button of this.buttons) {
             if (button.el) {
+                button.el.style.left = `${button.x - button.w / 2}px`
+                button.el.style.top = `${button.y - button.h / 2}px`
                 this.surface.appendChild(button.el)
             }
         }
@@ -800,6 +1081,10 @@ export class TouchGamepad {
             cx: x, cy: y, x, y, rim: false, rimSince: 0, sprinted: false, dir: 0, value: 0,
         }
         this.fingers.set(event.pointerId, finger)
+        if (this.calibration) {
+            this.watchCalibration()
+            return
+        }
 
         // 1) face cluster (nearest within reach), 2) any other button, 3) D-pad, 4) zones
         const faceHit = this.faceHit(x, y)
@@ -808,7 +1093,7 @@ export class TouchGamepad {
             finger.pressed = faceHit
             this.tick()
         } else {
-            const button = this.buttonAt(x, y)
+            const button = this.buttonAt(x, y) ?? this.shoulderAt(x, y)
             if (button) {
                 if (button.extra) {
                     this.fingers.delete(event.pointerId)
@@ -828,7 +1113,7 @@ export class TouchGamepad {
                 button.value = button.analog ? this.pedalValue(button, y) : 1
                 this.tick()
             } else {
-                const dpad = this.dpads.find(d => !d.floating && Math.hypot(x - d.x, y - d.y) <= d.r + 12 * this.unit)
+                const dpad = this.dpads.find(d => !d.floating && (Math.hypot(x - d.x, y - d.y) <= d.r + 12 * this.unit || (d.zone && inBox(d.zone, x, y))))
                     ?? this.dpads.find(d => d.floating && d.zone && inBox(d.zone, x, y))
                 const stick = dpad ? undefined : this.sticks.find(s => inBox(s.zone, x, y))
                 const look = dpad || stick ? undefined : this.looks.find(l => inBox(l.zone, x, y))
@@ -874,6 +1159,14 @@ export class TouchGamepad {
         event.preventDefault()
         event.stopPropagation()
 
+        if (this.calibration) {
+            const [x, y] = this.toLocal(event.clientX, event.clientY)
+            finger.x = x
+            finger.y = y
+            if (Math.hypot(x - finger.cx, y - finger.cy) > CALIBRATE_STILL_PX) this.watchCalibration()
+            return
+        }
+
         // Every sample of the gesture, not just the last one per frame (Chrome coalesces moves)
         const samples = typeof event.getCoalescedEvents == "function" ? event.getCoalescedEvents() : []
         const points = samples.length > 0 ? samples : [event]
@@ -891,7 +1184,7 @@ export class TouchGamepad {
         }
 
         if (finger.kind == "face") {
-            const hit = this.faceHit(finger.x, finger.y)
+            const hit = this.faceHit(finger.x, finger.y, true)
             let added = false
             for (const button of hit) {
                 if (!finger.pressed.has(button)) added = true
@@ -919,6 +1212,10 @@ export class TouchGamepad {
             this.events.onInteraction?.("up")
         }
         this.fingers.delete(event.pointerId)
+        if (this.calibration) {
+            this.watchCalibration()
+            return
+        }
         if (finger.kind == "stick" && finger.stick) {
             const memory = this.stickMemory[finger.stick.side]
             memory.lastEnd = performance.now()
@@ -941,7 +1238,10 @@ export class TouchGamepad {
 
     /// Face buttons under a thumb: the nearest one within reach, plus its neighbour when the
     /// thumb sits between the two (A+B with one thumb, like on a real pad)
-    private faceHit(x: number, y: number): Set<ButtonCtl> {
+    /// Full surface: inside the face area the nearest button always answers, and a thumb that
+    /// started on one keeps the nearest wherever it slides (nobody is looking at the glass)
+    private faceHit(x: number, y: number, sliding = false): Set<ButtonCtl> {
+        const anywhere = this.faceZone != null && (sliding || inBox(this.faceZone, x, y))
         const hit = new Set<ButtonCtl>()
         let first: ButtonCtl | null = null
         let firstDistance = Infinity
@@ -960,7 +1260,7 @@ export class TouchGamepad {
                 secondDistance = distance
             }
         }
-        if (first && firstDistance <= first.w / 2 + first.slop) {
+        if (first && (anywhere || firstDistance <= first.w / 2 + first.slop)) {
             hit.add(first)
             if (second && secondDistance <= second.w / 2 + second.slop && secondDistance - firstDistance < first.w * 0.3) {
                 hit.add(second)
@@ -986,6 +1286,20 @@ export class TouchGamepad {
                 best = button
                 bestDistance = distance
             }
+        }
+        return best
+    }
+
+    /// Full surface: a touch in the shoulder row that missed them all (over the notch, between
+    /// two) goes to the nearest shoulder. Never to the middle buttons: those need a real hit.
+    private shoulderAt(x: number, y: number): ButtonCtl | null {
+        if (y >= this.bandBottom || Math.abs(x - this.area.w / 2) < 80 * this.unit) {
+            return null
+        }
+        let best: ButtonCtl | null = null
+        for (const button of this.buttons) {
+            if (!["lt", "lb", "rb", "rt"].includes(button.id) || button.shape != "pill") continue
+            if (!best || Math.abs(x - button.x) - button.w / 2 < Math.abs(x - best.x) - best.w / 2) best = button
         }
         return best
     }
@@ -1223,7 +1537,7 @@ export class TouchGamepad {
             if (!base || !knob) continue
             const cx = finger ? finger.cx : stick.home.x
             const cy = finger ? finger.cy : stick.home.y
-            const height = stick.horizontal ? 52 * this.unit : stick.r * 2
+            const height = stick.horizontal ? this.barHeight() : stick.r * 2
             base.style.left = `${cx - stick.r}px`
             base.style.top = `${cy - height / 2}px`
             base.classList.toggle("on", !!finger)
